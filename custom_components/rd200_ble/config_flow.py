@@ -37,7 +37,7 @@ class Discovery:
 
     name: str
     discovery_info: BluetoothServiceInfo
-    device: RD200Device
+    device: RD200Device | None
 
 
 def get_name(device: RD200Device) -> str:
@@ -105,16 +105,13 @@ class RD200ConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(discovery_info.address)
         self._abort_if_unique_id_configured()
 
-        try:
-            device = await self._get_device_data(discovery_info)
-        except RD200DeviceUpdateError:
-            return self.async_abort(reason="cannot_connect")
-        except Exception:  # pylint: disable=broad-except
-            return self.async_abort(reason="unknown")
-
-        name = get_name(device)
+        # Do not connect here. This step runs unattended for every advertisement
+        # whose name matches the manifest, so connecting would take a proxy
+        # connection slot for each one, including devices that are not RadonEyes.
+        # The device is read in async_step_bluetooth_confirm, once the user accepts.
+        name = discovery_info.advertisement.local_name or discovery_info.name
         self.context["title_placeholders"] = {"name": name}
-        self._discovered_device = Discovery(name, discovery_info, device)
+        self._discovered_device = Discovery(name, discovery_info, None)
 
         return await self.async_step_bluetooth_confirm()
 
@@ -123,6 +120,15 @@ class RD200ConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Confirm discovery."""
         if user_input is not None:
+            assert self._discovered_device is not None
+            try:
+                self._discovered_device.device = await self._get_device_data(
+                    self._discovered_device.discovery_info
+                )
+            except RD200DeviceUpdateError:
+                return self.async_abort(reason="cannot_connect")
+            except Exception:  # pylint: disable=broad-except
+                return self.async_abort(reason="unknown")
             return self.async_create_entry(
                 title=self.context["title_placeholders"]["name"], data={}
             )
