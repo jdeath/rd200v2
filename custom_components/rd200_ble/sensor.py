@@ -179,7 +179,10 @@ class RD200Sensor(CoordinatorEntity[DataUpdateCoordinator[RD200Device]], SensorE
 
         name = f"{rd200_device.name} {rd200_device.identifier}"
 
-        self._attr_unique_id = f"{name}_{entity_description.key}"
+        # Keyed by address, not by name: the advertised name can be wrong in
+        # Home Assistant's Bluetooth cache, and a name-based unique id would then
+        # create a second set of entities at the next start.
+        self._attr_unique_id = f"{rd200_device.address}_{entity_description.key}"
 
         self._id = rd200_device.address
         self._attr_device_info = DeviceInfo(

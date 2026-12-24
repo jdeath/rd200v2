@@ -208,3 +208,11 @@ async def test_no_attribute_when_all_readings_are_fresh(hass):
     sensors, _ = await make_sensors(hass, METRIC_SYSTEM, stale_keys=[])
     for key, entity in sensors.items():
         assert entity.extra_state_attributes is None, key
+
+
+@pytest.mark.asyncio
+async def test_unique_id_uses_address_not_name(hass):
+    sensors, _ = await make_sensors(hass, METRIC_SYSTEM)
+    for key, entity in sensors.items():
+        assert entity.unique_id == f"00:11:22:33:44:55_{key}"
+        assert "RD200" not in entity.unique_id
