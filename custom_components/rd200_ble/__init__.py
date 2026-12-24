@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -162,9 +163,56 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
+    async_migrate_unique_ids(hass, entry.entry_id, address)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
+
+
+def new_unique_id(old_unique_id: str, address: str, keys: list[str]) -> str | None:
+    """Return the address-based unique id for a name-based one, or None.
+
+    Name-based ids were ``f"{name} {identifier}_{key}"``. Keys contain
+    underscores, so match the longest key that the old id ends with.
+    """
+    if old_unique_id.startswith(f"{address}_"):
+        return None
+    for key in sorted(keys, key=len, reverse=True):
+        if old_unique_id.endswith(f"_{key}"):
+            return f"{address}_{key}"
+    return None
+
+
+def async_migrate_unique_ids(hass: HomeAssistant, entry_id: str, address: str) -> None:
+    """Move this entry's sensors from name-based to address-based unique ids.
+
+    Entity ids and history stay as they are. A wrong cached name can have left
+    two name-based copies of one sensor; the oldest, the original, takes the new
+    id, and the newer copy is left for the user to delete.
+    """
+    from .sensor import SENSORS_MAPPING_TEMPLATE
+
+    keys = list(SENSORS_MAPPING_TEMPLATE)
+    registry = er.async_get(hass)
+    entries = sorted(
+        er.async_entries_for_config_entry(registry, entry_id),
+        key=lambda entity_entry: entity_entry.created_at,
+    )
+    for entity_entry in entries:
+        if entity_entry.domain != Platform.SENSOR:
+            continue
+        new_id = new_unique_id(entity_entry.unique_id, address, keys)
+        if new_id is None:
+            continue
+        if registry.async_get_entity_id(Platform.SENSOR, DOMAIN, new_id):
+            _LOGGER.warning(
+                "Not migrating %s: %s already exists; delete the duplicate",
+                entity_entry.entity_id,
+                new_id,
+            )
+            continue
+        registry.async_update_entity(entity_entry.entity_id, new_unique_id=new_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
