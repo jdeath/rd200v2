@@ -77,7 +77,7 @@ class RD200BluetoothDeviceData:
 
     def __init__(
         self,
-        logger: Logger,
+        logger: logging.Logger,
         elevation: int | None = None,
         is_metric: bool = True,
         voltage: tuple[float, float] = (2.4, 3.2),
@@ -87,6 +87,8 @@ class RD200BluetoothDeviceData:
         self.is_metric = is_metric
         self.elevation = elevation
         self.voltage = voltage
+        # The integration disables this on retries to force GATT rediscovery.
+        self.use_services_cache = True
         self._command_data = None
         self._event = None
 
@@ -107,18 +109,29 @@ class RD200BluetoothDeviceData:
 
         async def _async_disconnect_on_missing_services_wrap(
             self, *args: Any, **kwargs: Any
-        ) -> None:
+        ) -> Any:
             try:
                 return await func(self, *args, **kwargs)
             except (BleakServiceMissing, BleakCharacteristicMissing) as ex:
-                logger.warning(
-                    "%s: Missing service or characteristic, disconnecting to force refetch of GATT services: %s",
-                    self.name,
+                self.logger.warning(
+                    "Missing service or characteristic, disconnecting to force "
+                    "refetch of GATT services: %s",
                     ex,
                 )
-                if self.client:
-                    await self.client.clear_cache()
-                    await self.client.disconnect()
+                client = args[0] if args else kwargs.get("client")
+                if client is not None:
+                    try:
+                        clear_cache = getattr(client, "clear_cache", None)
+                        if clear_cache is not None:
+                            await clear_cache()
+                    except Exception as cleanup_err:  # pylint: disable=broad-except
+                        self.logger.debug("Could not clear GATT cache: %s", cleanup_err)
+                    try:
+                        await client.disconnect()
+                    except Exception as cleanup_err:  # pylint: disable=broad-except
+                        self.logger.debug(
+                            "Could not disconnect after GATT error: %s", cleanup_err
+                        )
                 raise
 
         return cast(WrapFuncType, _async_disconnect_on_missing_services_wrap)
@@ -127,19 +140,19 @@ class RD200BluetoothDeviceData:
     async def _get_radon(self, client: BleakClient, device: RD200Device) -> RD200Device:
 
         self._event = asyncio.Event()
+        self._command_data = None
         try:
             await client.start_notify(
                 RADON_CHARACTERISTIC_UUID_READ, self.notification_handler
             )
-        except:
-            self.logger.warn("_get_radon Bleak error 1")
+        except Exception as err:  # pylint: disable=broad-except
+            self.logger.warning("_get_radon start_notify failed: %s", err)
             device.sensors["radon"] = None
             device.sensors["radon_1day_level"] = None
             device.sensors["radon_1month_level"] = None
             device.sensors["radon_C_now"] = None
             device.sensors["radon_C_last"] = None
-            self._command_data = None
-            return device
+            raise
         
         await client.write_gatt_char(RADON_CHARACTERISTIC_UUID_WRITE, WRITE_VALUE)
 
@@ -148,9 +161,10 @@ class RD200BluetoothDeviceData:
         try:
             await asyncio.wait_for(self._event.wait(), 15)
         except asyncio.TimeoutError:
-            self.logger.warn("_get_radon Timeout getting command data.")
-        except:
-            self.logger.warn("_get_radon Bleak error 2")
+            self.logger.warning("_get_radon Timeout getting command data.")
+        except Exception as err:  # pylint: disable=broad-except
+            self.logger.warning("_get_radon notification wait failed: %s", err)
+            raise
 
         await client.stop_notify(RADON_CHARACTERISTIC_UUID_READ)
 
@@ -193,12 +207,14 @@ class RD200BluetoothDeviceData:
     ) -> RD200Device:
 
         self._event = asyncio.Event()
+        self._command_data = None
         try:
             await client.start_notify(
                 RADON_CHARACTERISTIC_UUID_READ, self.notification_handler
             )
-        except:
-            self.logger.warn("_get_radon_uptime Bleak error 1")
+        except Exception as err:  # pylint: disable=broad-except
+            self.logger.warning("_get_radon_uptime start_notify failed: %s", err)
+            raise
 
         await client.write_gatt_char(RADON_CHARACTERISTIC_UUID_WRITE, b"\x51")
 
@@ -207,9 +223,10 @@ class RD200BluetoothDeviceData:
         try:
             await asyncio.wait_for(self._event.wait(), 5)
         except asyncio.TimeoutError:
-            self.logger.warn("_get_radon_uptime Timeout getting command data.")
-        except:
-            self.logger.warn("_get_radon_uptime Bleak error 2")
+            self.logger.warning("_get_radon_uptime Timeout getting command data.")
+        except Exception as err:  # pylint: disable=broad-except
+            self.logger.warning("_get_radon_uptime notification wait failed: %s", err)
+            raise
 
         await client.stop_notify(RADON_CHARACTERISTIC_UUID_READ)
 
@@ -241,6 +258,7 @@ class RD200BluetoothDeviceData:
     ) -> RD200Device:
 
         self._event = asyncio.Event()
+        self._command_data = None
         await client.start_notify(
             RADON_CHARACTERISTIC_UUID_READ_OLDVERSION, self.notification_handler
         )
@@ -253,11 +271,11 @@ class RD200BluetoothDeviceData:
         try:
             await asyncio.wait_for(self._event.wait(), 5)
         except asyncio.TimeoutError:
-            self.logger.warn("Timeout getting command data.")
+            self.logger.warning("Timeout getting command data.")
 
         await client.stop_notify(RADON_CHARACTERISTIC_UUID_READ_OLDVERSION)
 
-        if self._command_data is not None and len(self._command_data) >= 13:
+        if self._command_data is not None and len(self._command_data) >= 14:
             RadonValuePCI = struct.unpack("<f", self._command_data[2:6])[0]
             device.sensors["radon"] = round(float(RadonValuePCI),2)
             if self.is_metric:
@@ -286,6 +304,7 @@ class RD200BluetoothDeviceData:
     ) -> RD200Device:
 
         self._event = asyncio.Event()
+        self._command_data = None
         await client.start_notify(
             RADON_CHARACTERISTIC_UUID_READ_OLDVERSION, self.notification_handler
         )
@@ -298,11 +317,11 @@ class RD200BluetoothDeviceData:
         try:
             await asyncio.wait_for(self._event.wait(), 5)
         except asyncio.TimeoutError:
-            self.logger.warn("Timeout getting command data.")
+            self.logger.warning("Timeout getting command data.")
 
         await client.stop_notify(RADON_CHARACTERISTIC_UUID_READ_OLDVERSION)
 
-        if self._command_data is not None and len(self._command_data) >= 13:
+        if self._command_data is not None and len(self._command_data) >= 16:
             RadonValuePCI = struct.unpack("<f", self._command_data[12:16])[0]
             device.sensors["radon_peak"] = round(float(RadonValuePCI),2)
             if self.is_metric:
@@ -334,12 +353,14 @@ class RD200BluetoothDeviceData:
     ) -> RD200Device:
 
         self._event = asyncio.Event()
+        self._command_data = None
         try:
             await client.start_notify(
                 RADON_CHARACTERISTIC_UUID_READ, self.notification_handler
             )
-        except:
-            self.logger.warn("_get_radon_peak Bleak error 1")
+        except Exception as err:  # pylint: disable=broad-except
+            self.logger.warning("_get_radon_peak start_notify failed: %s", err)
+            raise
 
         await client.write_gatt_char(RADON_CHARACTERISTIC_UUID_WRITE, b"\x40")
 
@@ -349,9 +370,10 @@ class RD200BluetoothDeviceData:
         try:
             await asyncio.wait_for(self._event.wait(), 5)
         except asyncio.TimeoutError:
-            self.logger.warn("_get_radon_peak Timeout getting command data.")
-        except:
-            self.logger.warn("_get_radon_peak Bleak error 2")
+            self.logger.warning("_get_radon_peak Timeout getting command data.")
+        except Exception as err:  # pylint: disable=broad-except
+            self.logger.warning("_get_radon_peak notification wait failed: %s", err)
+            raise
 
         await client.stop_notify(RADON_CHARACTERISTIC_UUID_READ)
 
@@ -384,16 +406,20 @@ class RD200BluetoothDeviceData:
     async def update_device(self, ble_device: BLEDevice) -> RD200Device:
         """Connects to the device through BLE and retrieves relevant data"""
         device = RD200Device()
-        device.name = ble_device.name
+        device.name = ble_device.name or ""
         device.address = ble_device.address
         
         loop = asyncio.get_running_loop()
         disconnect_future = loop.create_future()
+        connect_kwargs: dict[str, Any] = {}
+        if not self.use_services_cache:
+            connect_kwargs["use_services_cache"] = False
         client: BleakClientWithServiceCache = (
             await establish_connection(  # pylint: disable=line-too-long
                 BleakClientWithServiceCache,
                 ble_device,
                 ble_device.address,
+                **connect_kwargs,
                 # Look up disconnect_future when called, so it can be replaced below
                 disconnected_callback=lambda client: self._handle_disconnect(
                     disconnect_future, client
@@ -416,7 +442,7 @@ class RD200BluetoothDeviceData:
                 asyncio.timeout(UPDATE_TIMEOUT),
             ):
 
-                if ble_device.name.startswith("FR:R2"):
+                if (ble_device.name or "").startswith("FR:R2"):
                     device = await self._get_radon_oldVersion(client, device)
                     device = await self._get_radon_peak_uptime_oldVersion(client, device)
                 else:
@@ -424,16 +450,22 @@ class RD200BluetoothDeviceData:
                     device = await self._get_radon_peak(client, device)
                     device = await self._get_radon_uptime(client, device)
 
-        except BleakError as err:
-            if "not found" in str(err):  # In future bleak this is a named exception
-                # Clear the char cache since a char is likely
-                # missing from the cache
+        except Exception:
+            # A failed GATT operation can leave a stale or partial service
+            # cache. Clear it so the next attempt discovers services afresh.
+            try:
                 await client.clear_cache()
-            raise
-        except UnsupportedDeviceError:
-            await client.disconnect()
+            except Exception as cleanup_err:  # pylint: disable=broad-except
+                self.logger.debug("Could not clear GATT cache: %s", cleanup_err)
             raise
         finally:
-            await client.disconnect()
+            try:
+                await client.disconnect()
+            except Exception as cleanup_err:  # pylint: disable=broad-except
+                # Cleanup must not hide the original read error or turn a
+                # successfully retrieved reading into a failed update.
+                self.logger.debug(
+                    "Could not disconnect from %s: %s", client.address, cleanup_err
+                )
 
         return device

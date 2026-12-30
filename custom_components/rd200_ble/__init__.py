@@ -1,6 +1,7 @@
 """The RD200 BLE integration."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from datetime import timedelta
 import logging
@@ -27,11 +28,77 @@ from .const import (
     DEFAULT_MAX_CACHE_AGE_HOURS,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    UPDATE_ATTEMPTS,
+    UPDATE_RETRY_DELAYS,
 )
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _async_read_with_retries(
+    hass: HomeAssistant,
+    address: str,
+    elevation: int | None,
+    is_metric: bool,
+) -> RD200Device:
+    """Read a device, retrying failed BLE reads with a fresh connection.
+
+    BLE backends expose several platform-specific exception types. Retry ordinary
+    read errors at this boundary, but let task cancellation propagate. A new
+    parser and BLEDevice are used for every attempt so notification state and
+    stale device references cannot leak between attempts.
+    """
+    last_error: Exception | None = None
+
+    for attempt in range(UPDATE_ATTEMPTS):
+        try:
+            # The device reference can become stale after a disconnect or an
+            # adapter/proxy reconnection, so resolve it for every attempt.
+            ble_device = bluetooth.async_ble_device_from_address(hass, address)
+            if ble_device is None:
+                raise RuntimeError("Bluetooth device is not currently available")
+            rd200 = RD200BluetoothDeviceData(_LOGGER, elevation, is_metric)
+            # The first attempt can use the service cache. Retries must force
+            # fresh GATT discovery because some Bleak versions cannot clear it.
+            rd200.use_services_cache = attempt == 0
+            data = await rd200.update_device(ble_device)
+            if not any(value is not None for value in data.sensors.values()):
+                raise RuntimeError("No valid sensor data returned")
+            return data
+        except Exception as err:  # pylint: disable=broad-except
+            last_error = err
+            # establish_connection can fail before returning a client, so also
+            # release any stale connection left by this attempt. Do this even
+            # after the final attempt so a failed disconnect is not leaked.
+            try:
+                await close_stale_connections_by_address(address)
+            except Exception as cleanup_err:  # pylint: disable=broad-except
+                _LOGGER.debug(
+                    "Could not close stale BLE connection for %s: %s",
+                    address,
+                    cleanup_err,
+                )
+            if attempt + 1 < UPDATE_ATTEMPTS:
+                _LOGGER.debug(
+                    "BLE update attempt %d/%d failed for %s: %s; retrying",
+                    attempt + 1,
+                    UPDATE_ATTEMPTS,
+                    address,
+                    err,
+                )
+                await asyncio.sleep(UPDATE_RETRY_DELAYS[attempt])
+            else:
+                _LOGGER.warning(
+                    "BLE update failed for %s after %d attempts: %s",
+                    address,
+                    UPDATE_ATTEMPTS,
+                    err,
+                )
+
+    assert last_error is not None
+    raise last_error
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -94,13 +161,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def _async_update_method() -> RD200Device:
         """Get data from RD200 BLE."""
         nonlocal cached_data
-        ble_device = bluetooth.async_ble_device_from_address(hass, address)
-        rd200 = RD200BluetoothDeviceData(_LOGGER, elevation, is_metric)
 
         try:
-            if ble_device is None:
-                raise RuntimeError("Bluetooth device is not currently available")
-            data = await rd200.update_device(ble_device)
+            data = await _async_read_with_retries(hass, address, elevation, is_metric)
         except Exception as err:
             cached_device = _cached_device()
             if _cache_enabled() and cached_device is not None:
